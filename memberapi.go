@@ -96,6 +96,7 @@ type Config struct {
 	Store       Store                                              // fileapi.Disk{Dir: "./uploads"}; nil -> no check of documents
 	Key         []byte                                             // 32 bytes or more, encrypts the documents; required with Store
 	Kinds       []string                                           // []string{"id_card", "passport", "business"} (default)
+	Least       map[string]int                                     // {"id_card": 3, "passport": 2}, pictures of one kind; 1 (default), 3 at most
 	Exists      func(ctx context.Context, id string) (bool, error) // who can get likes; nil -> everybody
 	OnAsk       func(ctx context.Context, check Check)             // tell the staff that documents wait
 	OnDecide    func(ctx context.Context, check Check)             // tell the user
@@ -289,6 +290,15 @@ func (m *Module) Check(ctx context.Context, userID string) (Check, error) {
 	return found[0], nil
 }
 
+// Sent [Public]: tells if a user sent documents that nobody refused.
+func (m *Module) Sent(ctx context.Context, userID string) (bool, error) {
+	check, err := m.Check(ctx, userID)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	return err == nil && (check.Status == Waiting || check.Status == Passed), err
+}
+
 // ids [Private]: the IDs of the documents.
 func ids(c Check) []string {
 	return strings.FieldsFunc(c.Files, func(r rune) bool { return r == ',' })
@@ -305,8 +315,8 @@ func (m *Module) Ask(ctx context.Context, userID, kind, name string, files [][]b
 		return Check{}, refuse("choose the kind of the document")
 	case name == "" || len([]rune(name)) > 100:
 		return Check{}, refuse("write your name as in the document")
-	case len(files) == 0 || len(files) > maxFiles:
-		return Check{}, refuse(fmt.Sprintf("send 1 to %d pictures", maxFiles))
+	case len(files) < max(m.config.Least[kind], 1) || len(files) > maxFiles:
+		return Check{}, refuse(fmt.Sprintf("send %d to %d pictures", max(m.config.Least[kind], 1), maxFiles))
 	}
 	for _, file := range files {
 		if len(file) > maxSize {

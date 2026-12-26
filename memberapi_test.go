@@ -169,6 +169,18 @@ func TestMembers(t *testing.T) {
 		ask("ann", "Ann", 400, "<html>")
 		ask("ann", "", 400, png)
 		ask("ann", "Ann", 400, png, png, png, png)
+		m.config.Least = map[string]int{"id_card": 3}
+		ask("ann", "Ann", 400, png, png)
+		sent := func(want bool) {
+			t.Helper()
+			if got, err := m.Sent(t.Context(), "ann"); err != nil || got != want {
+				t.Error("sent: ", got, err)
+			}
+		}
+		sent(false)
+		ask("ann", "Ann", 200, png, png, png)
+		sent(true)
+		m.config.Least = nil
 		ask("ann", "Ann", 200, png, png)
 		ask("ann", "Ann", 200, png)
 		if len(store.files) != 1 {
@@ -199,7 +211,7 @@ func TestMembers(t *testing.T) {
 		do("boss", "PUT", "/admin/ann", js, `{"pass":true}`, 200)
 		numbers(Numbers{Views: 2, Likes: 1, Verified: true})
 		ask("ann", "Ann", 400, png)
-		if asked != 3 || len(store.files) != 0 || len(told) != 2 || told[1] != "ann passed " {
+		if asked != 4 || len(store.files) != 0 || len(told) != 2 || told[1] != "ann passed " {
 			t.Error(len(store.files), told)
 		}
 		ask("bob", "Bob", 200, png)

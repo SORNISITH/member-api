@@ -22,6 +22,7 @@ err := members.Init()
 | `Store` | `Store` | none = no ID check; `fileapi.Disk`, `fileapi.S3FromEnv()` |
 | `Key` | `[]byte` | required with `Store`: 32 bytes or more, encrypts the documents |
 | `Kinds` | `[]string` | `id_card`, `passport`, `business` |
+| `Least` | `map[string]int` | 1 picture of each kind; `{"id_card": 3}`: front, back and face |
 | `Exists` | `func(ctx, id string) (bool, error)` | everybody can get likes |
 | `OnAsk` | `func(ctx, Check)` | none; tell the staff |
 | `OnDecide` | `func(ctx, Check)` | none; tell the user |
@@ -50,6 +51,7 @@ authapi.Config{OnDelete: func(ctx context.Context, user authapi.User) error { re
 - `Decide(ctx, userID, pass, reason, by) (Check, error)`: deletes the documents
 - `DeleteUser(ctx, userID) error`
 - `memberapi.ErrNotFound`
+- `Sent(ctx, userID) (bool, error)`: the documents wait or are accepted
 
 ## Endpoints
 
