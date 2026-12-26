@@ -1,0 +1,4 @@
+[
+  {"method": "GET", "path": "/api/members/likes/demo", "label": "Likes", "description": "Likes of a member.", "expect_status": 200},
+  {"method": "GET", "path": "/api/members/check", "label": "ID check", "description": "Own ID check, needs a login.", "expect_status": 401}
+]

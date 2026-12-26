@@ -1,0 +1,457 @@
+// Package memberapi:
+//
+//	members := memberapi.New(memberapi.Config{Router: r, Auth: auth, DB: db.DB, Dialect: string(db.Dialect), Store: store, Key: key, Admin: perms.Require("members", "manage")})
+//	err := members.Init()
+//	n, err := members.Numbers(ctx, id) // n.Views, n.Likes, n.Verified
+//
+// Routes: GET PUT DELETE /api/members/likes/:id  GET POST /api/members/check  /api/members/admin
+// Custom: Config{Exists: isShop, OnDecide: tellUser, Kinds: []string{"id_card", "passport"}}
+package memberapi
+
+import (
+	"bytes"
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	authapi "github.com/SORNISITH/auth-api"
+	dbtable "github.com/SORNISITH/db-table"
+	"github.com/gin-gonic/gin"
+)
+
+// Status of a check.
+const (
+	Waiting = "waiting"
+	Passed  = "passed"
+	Refused = "refused"
+)
+
+const (
+	maxFiles = 3
+	maxSize  = 8 << 20 // bytes of one file
+)
+
+// Store [Interface]: keeps the encrypted documents; fileapi.Disk{Dir: "./uploads"} and fileapi.S3 fit.
+type Store interface {
+	Save(ctx context.Context, id string, content io.Reader) error
+	Open(ctx context.Context, id string) (io.ReadCloser, error)
+	Delete(ctx context.Context, id string) error
+}
+
+// Check [Public]: the request of a user to be verified; the documents are deleted after the decision.
+type Check struct {
+	UserID    string `json:"user_id" db:"user_id,key,size=191"`
+	Kind      string `json:"kind" db:"kind,size=40"`              // one of Config.Kinds
+	Name      string `json:"name" db:"name,size=100"`             // as in the document
+	Status    string `json:"status" db:"status,size=10,index"`    // Waiting, Passed or Refused
+	Reason    string `json:"reason" db:"reason,size=500"`         // why it is refused, the user reads it
+	Files     string `json:"-" db:"files,size=200"`               // IDs in the Store, with ","
+	Count     int    `json:"files" db:"-"`                        // number of documents
+	CreatedAt int64  `json:"created_at" db:"created_at,index"`    // milliseconds
+	DecidedAt int64  `json:"decided_at" db:"decided_at"`          // 0 = not yet
+	DecidedBy string `json:"decided_by" db:"decided_by,size=191"` // user ID of the admin
+}
+
+// Numbers [Public]: what everybody sees about a member.
+type Numbers struct {
+	Views    int64 `json:"views"`
+	Likes    int64 `json:"likes"`
+	Verified bool  `json:"verified"`
+}
+
+// views [Private]: how often the page of a member was opened.
+type views struct {
+	ID    string `db:"id,key,size=191"`
+	Count int64  `db:"views"`
+}
+
+// like [Private]: one like of a user.
+type like struct {
+	ID        string `db:"id,key,size=64"` // hash of both users
+	MemberID  string `db:"member_id,size=191,index"`
+	UserID    string `db:"user_id,size=191,index"`
+	CreatedAt int64  `db:"created_at"`
+}
+
+// Config [Public]: settings and dependencies.
+type Config struct {
+	Router      gin.IRouter                                        // r, or nil -> no routes
+	Auth        authapi.Authenticator                              // required with Router
+	DB          *sql.DB                                            // required
+	Dialect     string                                             // "sqlite" (default) | "postgres" | "mysql"
+	TablePrefix string                                             // "nz_member_" (default)
+	Prefix      string                                             // "/api/members" (default)
+	Store       Store                                              // fileapi.Disk{Dir: "./uploads"}; nil -> no check of documents
+	Key         []byte                                             // 32 bytes or more, encrypts the documents; required with Store
+	Kinds       []string                                           // []string{"id_card", "passport", "business"} (default)
+	Exists      func(ctx context.Context, id string) (bool, error) // who can get likes; nil -> everybody
+	OnAsk       func(ctx context.Context, check Check)             // tell the staff that documents wait
+	OnDecide    func(ctx context.Context, check Check)             // tell the user
+	Admin       gin.HandlerFunc                                    // perms.Require("members", "manage"); nil -> no admin routes
+	Logger      *slog.Logger                                       // slog.Default() (default)
+}
+
+// Error [Public]: a message for the user with its HTTP status.
+type Error struct {
+	Status  int
+	Message string
+}
+
+// Error [Public]: returns the message.
+func (e *Error) Error() string { return e.Message }
+
+// ErrNotFound [Public]: there is no such member or check.
+var ErrNotFound error = &Error{http.StatusNotFound, "not found"}
+
+// refuse [Private]: makes an error that the user can read.
+func refuse(message string) error { return &Error{http.StatusBadRequest, message} }
+
+// Module [Public]: likes, views and ID checks of members.
+type Module struct {
+	config Config
+	views  dbtable.Table[views]
+	likes  dbtable.Table[like]
+	checks dbtable.Table[Check]
+	box    cipher.AEAD
+
+	mu   sync.Mutex
+	day  string
+	seen map[[32]byte]bool // visitors of this day
+}
+
+// New [Public]: creates the module.
+func New(config Config) *Module {
+	for value, fallback := range map[*string]string{&config.Dialect: "sqlite", &config.TablePrefix: "nz_member_", &config.Prefix: "/api/members"} {
+		if *value == "" {
+			*value = fallback
+		}
+	}
+	if len(config.Kinds) == 0 {
+		config.Kinds = []string{"id_card", "passport", "business"}
+	}
+	if config.Logger == nil {
+		config.Logger = slog.Default()
+	}
+	return &Module{config: config, views: dbtable.Table[views]{DB: config.DB, Dialect: config.Dialect, Name: config.TablePrefix + "views"},
+		likes:  dbtable.Table[like]{DB: config.DB, Dialect: config.Dialect, Name: config.TablePrefix + "likes"},
+		checks: dbtable.Table[Check]{DB: config.DB, Dialect: config.Dialect, Name: config.TablePrefix + "checks"}}
+}
+
+// Init [Public]: creates the tables and mounts the routes.
+func (m *Module) Init() error {
+	c := m.config
+	if c.DB == nil || c.Router != nil && c.Auth == nil {
+		return errors.New("member-api: DB is required, and Auth with Router")
+	}
+	if c.Store != nil {
+		if len(c.Key) < 32 {
+			return errors.New("member-api: Key needs 32 bytes or more")
+		}
+		key := sha256.Sum256(append([]byte("member-api:"), c.Key...))
+		block, err := aes.NewCipher(key[:])
+		if err != nil {
+			return err
+		}
+		if m.box, err = cipher.NewGCM(block); err != nil {
+			return err
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	if err := errors.Join(m.views.Sync(ctx), m.likes.Sync(ctx), m.checks.Sync(ctx)); err != nil {
+		return fmt.Errorf("member-api: %w", err)
+	}
+	if c.Router != nil {
+		m.mount()
+	}
+	return nil
+}
+
+// Numbers [Public]: returns the views, likes and the check of a member.
+func (m *Module) Numbers(ctx context.Context, id string) (n Numbers, err error) {
+	seen, err := m.views.Find(ctx, "WHERE id = ?", id)
+	if err != nil {
+		return n, err
+	}
+	if len(seen) > 0 {
+		n.Views = seen[0].Count
+	}
+	if n.Likes, err = m.count(ctx, id); err != nil {
+		return n, err
+	}
+	check, err := m.Check(ctx, id)
+	if errors.Is(err, ErrNotFound) {
+		err = nil
+	}
+	n.Verified = check.Status == Passed
+	return n, err
+}
+
+// count [Private]: returns the number of likes.
+func (m *Module) count(ctx context.Context, id string) (n int64, err error) {
+	query := "SELECT COUNT(*) FROM " + m.likes.Name + " WHERE member_id = ?"
+	if m.config.Dialect == "postgres" {
+		query = strings.Replace(query, "?", "$1", 1)
+	}
+	return n, m.config.DB.QueryRowContext(ctx, query, id).Scan(&n)
+}
+
+// View [Public]: counts a visit of the page of a member, once a day for each visitor: members.View(ctx, id, c.ClientIP()+c.Request.UserAgent()).
+func (m *Module) View(ctx context.Context, id, visitor string) error {
+	key, today := sha256.Sum256([]byte(id+"\x00"+visitor)), time.Now().Format(time.DateOnly)
+	m.mu.Lock()
+	// shortcut: in the memory of one process and 100,000 visitors, use a table for more.
+	if m.day != today || len(m.seen) >= 100_000 {
+		m.day, m.seen = today, map[[32]byte]bool{}
+	}
+	old := m.seen[key]
+	m.seen[key] = true
+	m.mu.Unlock()
+	if old {
+		return nil
+	}
+	add := func() (int64, error) { return m.views.Exec(ctx, "UPDATE {t} SET views = views + 1 WHERE id = ?", id) }
+	n, err := add()
+	if err != nil || n > 0 {
+		return err
+	}
+	if err := m.views.Insert(ctx, views{id, 1}); err != nil { // another request was first
+		if n, again := add(); again == nil && n > 0 {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+// likeID [Private]: the same for the same two users.
+func likeID(userID, id string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(userID+"\x00"+id)))
+}
+
+// Liked [Public]: reports whether a user likes a member.
+func (m *Module) Liked(ctx context.Context, userID, id string) (bool, error) {
+	found, err := m.likes.Find(ctx, "WHERE id = ?", likeID(userID, id))
+	return len(found) > 0, err
+}
+
+// Like [Public]: saves or removes the like of a user.
+func (m *Module) Like(ctx context.Context, userID, id string, on bool) error {
+	key := likeID(userID, id)
+	if !on {
+		_, err := m.likes.Exec(ctx, "DELETE FROM {t} WHERE id = ?", key)
+		return err
+	}
+	if userID == id {
+		return refuse("you cannot like yourself")
+	}
+	if m.config.Exists != nil {
+		if ok, err := m.config.Exists(ctx, id); err != nil {
+			return err
+		} else if !ok {
+			return ErrNotFound
+		}
+	}
+	if old, err := m.Liked(ctx, userID, id); err != nil || old {
+		return err
+	}
+	if err := m.likes.Insert(ctx, like{key, id, userID, time.Now().UnixMilli()}); err != nil {
+		if old, again := m.Liked(ctx, userID, id); again == nil && old { // two clicks at the same moment
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+// Check [Public]: returns the check of a user, or ErrNotFound.
+func (m *Module) Check(ctx context.Context, userID string) (Check, error) {
+	found, err := m.checks.Find(ctx, "WHERE user_id = ?", userID)
+	if err != nil {
+		return Check{}, err
+	}
+	if len(found) == 0 {
+		return Check{}, ErrNotFound
+	}
+	found[0].Count = len(ids(found[0]))
+	return found[0], nil
+}
+
+// ids [Private]: the IDs of the documents.
+func ids(c Check) []string {
+	return strings.FieldsFunc(c.Files, func(r rune) bool { return r == ',' })
+}
+
+// Ask [Public]: saves the documents of a user and waits for the decision; a new request replaces the old one.
+func (m *Module) Ask(ctx context.Context, userID, kind, name string, files [][]byte) (Check, error) {
+	if m.box == nil {
+		return Check{}, refuse("there is no check of documents")
+	}
+	name = strings.TrimSpace(strings.ReplaceAll(strings.ToValidUTF8(name, ""), "\x00", ""))
+	switch {
+	case !slices.Contains(m.config.Kinds, kind):
+		return Check{}, refuse("choose the kind of the document")
+	case name == "" || len([]rune(name)) > 100:
+		return Check{}, refuse("write your name as in the document")
+	case len(files) == 0 || len(files) > maxFiles:
+		return Check{}, refuse(fmt.Sprintf("send 1 to %d pictures", maxFiles))
+	}
+	for _, file := range files {
+		if len(file) > maxSize {
+			return Check{}, refuse("a picture is too big, 8 MB at most")
+		}
+		if typeOf(file) == "" {
+			return Check{}, refuse("send JPEG, PNG, WebP or PDF")
+		}
+	}
+	old, err := m.Check(ctx, userID)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return old, err
+	}
+	if old.Status == Passed {
+		return old, refuse("you are verified already")
+	}
+	check := Check{UserID: userID, Kind: kind, Name: name, Status: Waiting, Count: len(files), CreatedAt: time.Now().UnixMilli()}
+	var saved []string
+	for _, file := range files {
+		id := rand.Text()
+		saved = append(saved, id)
+		nonce := make([]byte, m.box.NonceSize())
+		_, _ = rand.Read(nonce) // never fails
+		if err := m.config.Store.Save(ctx, id, bytes.NewReader(m.box.Seal(nonce, nonce, file, []byte(id)))); err != nil {
+			m.forget(ctx, saved)
+			return check, err
+		}
+	}
+	check.Files = strings.Join(saved, ",")
+	err = dbtable.Tx(ctx, m.config.DB, func(tx *sql.Tx) error {
+		table := m.checks.In(tx)
+		if _, err := table.Exec(ctx, "DELETE FROM {t} WHERE user_id = ? AND status <> ?", userID, Passed); err != nil {
+			return err
+		}
+		return table.Insert(ctx, check)
+	})
+	if err != nil {
+		m.forget(ctx, saved)
+		return check, err
+	}
+	m.forget(ctx, ids(old))
+	if m.config.OnAsk != nil {
+		m.config.OnAsk(context.WithoutCancel(ctx), check)
+	}
+	return check, nil
+}
+
+// forget [Private]: deletes documents.
+func (m *Module) forget(ctx context.Context, files []string) {
+	ctx = context.WithoutCancel(ctx)
+	for _, id := range files {
+		if m.config.Store == nil {
+			return
+		}
+		if err := m.config.Store.Delete(ctx, id); err != nil {
+			m.config.Logger.Error("member-api: a document is not deleted", "id", id, "error", err)
+		}
+	}
+}
+
+// typeOf [Private]: the type of a document by its content, "" = not allowed.
+func typeOf(file []byte) string {
+	kind := http.DetectContentType(file)
+	if slices.Contains([]string{"image/jpeg", "image/png", "image/webp", "application/pdf"}, kind) {
+		return kind
+	}
+	return ""
+}
+
+// Document [Public]: returns a document of a waiting check, n starts at 0.
+func (m *Module) Document(ctx context.Context, userID string, n int) ([]byte, error) {
+	check, err := m.Check(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	files := ids(check)
+	if n < 0 || n >= len(files) || m.box == nil {
+		return nil, ErrNotFound
+	}
+	content, err := m.config.Store.Open(ctx, files[n])
+	if err != nil {
+		return nil, err
+	}
+	defer content.Close()
+	secret, err := io.ReadAll(content)
+	if err != nil {
+		return nil, err
+	}
+	if len(secret) < m.box.NonceSize() {
+		return nil, errors.New("member-api: a document is broken")
+	}
+	return m.box.Open(nil, secret[:m.box.NonceSize()], secret[m.box.NonceSize():], []byte(files[n]))
+}
+
+// Checks [Public]: returns 50 checks with this status, "" = all, oldest first.
+func (m *Module) Checks(ctx context.Context, status string, page int) ([]Check, error) {
+	found, err := m.checks.Find(ctx, "WHERE (? = '' OR status = ?) ORDER BY created_at, user_id LIMIT 50 OFFSET ?", status, status, (min(max(page, 1), 1_000_000)-1)*50)
+	for i := range found {
+		found[i].Count = len(ids(found[i]))
+	}
+	return found, err
+}
+
+// Decide [Public]: accepts or refuses a user and deletes the documents; false for a verified user takes the mark away.
+func (m *Module) Decide(ctx context.Context, userID string, pass bool, reason, by string) (Check, error) {
+	check, err := m.Check(ctx, userID)
+	if err != nil {
+		return check, err
+	}
+	if len([]rune(reason)) > 500 {
+		return check, refuse("the reason is too long")
+	}
+	if pass && check.Status != Waiting {
+		return check, refuse("there are no documents to accept")
+	}
+	files := ids(check)
+	check.Status, check.Reason, check.DecidedAt, check.DecidedBy, check.Count = Refused, reason, time.Now().UnixMilli(), by, 0
+	if pass {
+		check.Status, check.Reason = Passed, ""
+	}
+	// The same documents that the admin saw, not newer ones.
+	n, err := m.checks.Exec(ctx, "UPDATE {t} SET status = ?, reason = ?, files = '', decided_at = ?, decided_by = ? WHERE user_id = ? AND files = ?", check.Status, check.Reason, check.DecidedAt, by, userID, check.Files)
+	if err != nil {
+		return check, err
+	}
+	if n == 0 {
+		return check, &Error{http.StatusConflict, "this has changed, look again"}
+	}
+	m.forget(ctx, files)
+	check.Files = ""
+	if m.config.OnDecide != nil {
+		m.config.OnDecide(context.WithoutCancel(ctx), check)
+	}
+	return check, nil
+}
+
+// DeleteUser [Public]: deletes the likes, views and documents of a user, for authapi.Config{OnDelete}.
+func (m *Module) DeleteUser(ctx context.Context, userID string) error {
+	check, err := m.Check(ctx, userID)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	m.forget(ctx, ids(check))
+	_, a := m.checks.Exec(ctx, "DELETE FROM {t} WHERE user_id = ?", userID)
+	_, b := m.likes.Exec(ctx, "DELETE FROM {t} WHERE user_id = ? OR member_id = ?", userID, userID)
+	_, c := m.views.Exec(ctx, "DELETE FROM {t} WHERE id = ?", userID)
+	return errors.Join(a, b, c)
+}
