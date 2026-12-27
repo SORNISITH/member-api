@@ -95,6 +95,7 @@ type Config struct {
 	Prefix      string                                             // "/api/members" (default)
 	Store       Store                                              // fileapi.Disk{Dir: "./uploads"}; nil -> no check of documents
 	Key         []byte                                             // 32 bytes or more, encrypts the documents; required with Store
+	OldKeys     [][]byte                                           // [][]byte{oldKey}: still opens documents, never used for new ones
 	Kinds       []string                                           // []string{"id_card", "passport", "business"} (default)
 	Least       map[string]int                                     // {"id_card": 3, "passport": 2}, pictures of one kind; 1 (default), 3 at most
 	Exists      func(ctx context.Context, id string) (bool, error) // who can get likes; nil -> everybody
@@ -125,7 +126,7 @@ type Module struct {
 	views  dbtable.Table[views]
 	likes  dbtable.Table[like]
 	checks dbtable.Table[Check]
-	box    cipher.AEAD
+	boxes  []cipher.AEAD // the first one is for Key, then OldKeys
 
 	mu   sync.Mutex
 	day  string
@@ -160,13 +161,17 @@ func (m *Module) Init() error {
 		if len(c.Key) < 32 {
 			return errors.New("member-api: Key needs 32 bytes or more")
 		}
-		key := sha256.Sum256(append([]byte("member-api:"), c.Key...))
-		block, err := aes.NewCipher(key[:])
-		if err != nil {
-			return err
-		}
-		if m.box, err = cipher.NewGCM(block); err != nil {
-			return err
+		for _, key := range append([][]byte{c.Key}, c.OldKeys...) {
+			sum := sha256.Sum256(append([]byte("member-api:"), key...))
+			block, err := aes.NewCipher(sum[:])
+			if err != nil {
+				return err
+			}
+			box, err := cipher.NewGCM(block)
+			if err != nil {
+				return err
+			}
+			m.boxes = append(m.boxes, box)
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -306,7 +311,7 @@ func ids(c Check) []string {
 
 // Ask [Public]: saves the documents of a user and waits for the decision; a new request replaces the old one.
 func (m *Module) Ask(ctx context.Context, userID, kind, name string, files [][]byte) (Check, error) {
-	if m.box == nil {
+	if m.boxes == nil {
 		return Check{}, refuse("there is no check of documents")
 	}
 	name = strings.TrimSpace(strings.ReplaceAll(strings.ToValidUTF8(name, ""), "\x00", ""))
@@ -338,9 +343,9 @@ func (m *Module) Ask(ctx context.Context, userID, kind, name string, files [][]b
 	for _, file := range files {
 		id := rand.Text()
 		saved = append(saved, id)
-		nonce := make([]byte, m.box.NonceSize())
+		nonce := make([]byte, m.boxes[0].NonceSize())
 		_, _ = rand.Read(nonce) // never fails
-		if err := m.config.Store.Save(ctx, id, bytes.NewReader(m.box.Seal(nonce, nonce, file, []byte(id)))); err != nil {
+		if err := m.config.Store.Save(ctx, id, bytes.NewReader(m.boxes[0].Seal(nonce, nonce, file, []byte(id)))); err != nil {
 			m.forget(ctx, saved)
 			return check, err
 		}
@@ -393,7 +398,7 @@ func (m *Module) Document(ctx context.Context, userID string, n int) ([]byte, er
 		return nil, err
 	}
 	files := ids(check)
-	if n < 0 || n >= len(files) || m.box == nil {
+	if n < 0 || n >= len(files) || m.boxes == nil {
 		return nil, ErrNotFound
 	}
 	content, err := m.config.Store.Open(ctx, files[n])
@@ -405,10 +410,17 @@ func (m *Module) Document(ctx context.Context, userID string, n int) ([]byte, er
 	if err != nil {
 		return nil, err
 	}
-	if len(secret) < m.box.NonceSize() {
+	if len(secret) < m.boxes[0].NonceSize() {
 		return nil, errors.New("member-api: a document is broken")
 	}
-	return m.box.Open(nil, secret[:m.box.NonceSize()], secret[m.box.NonceSize():], []byte(files[n]))
+	size := m.boxes[0].NonceSize()
+	for _, box := range m.boxes {
+		var file []byte
+		if file, err = box.Open(nil, secret[:size], secret[size:], []byte(files[n])); err == nil {
+			return file, nil
+		}
+	}
+	return nil, err
 }
 
 // Checks [Public]: returns 50 checks with this status, "" = all, oldest first.

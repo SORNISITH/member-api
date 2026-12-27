@@ -21,6 +21,7 @@ err := members.Init()
 | `Prefix` | `string` | `"/api/members"` |
 | `Store` | `Store` | none = no ID check; `fileapi.Disk`, `fileapi.S3FromEnv()` |
 | `Key` | `[]byte` | required with `Store`: 32 bytes or more, encrypts the documents |
+| `OldKeys` | `[][]byte` | none; keys from before, they still open documents |
 | `Kinds` | `[]string` | `id_card`, `passport`, `business` |
 | `Least` | `map[string]int` | 1 picture of each kind; `{"id_card": 3}`: front, back and face |
 | `Exists` | `func(ctx, id string) (bool, error)` | everybody can get likes |
@@ -68,6 +69,7 @@ authapi.Config{OnDelete: func(ctx context.Context, user authapi.User) error { re
 ## Limits
 
 - Views are remembered in the memory of one process, up to 100,000 visitors a day.
+- New `Key`: put the old one in `OldKeys` until all waiting documents are decided.
 - Lost `Key`: waiting documents cannot be opened, ask for them again.
 - Allow a request body of 25 MB for `POST /api/members/check`.
 - Ask a lawyer how long you may keep names of ID documents in your country.
