@@ -80,7 +80,7 @@ func (m *Module) handleCheck(c *gin.Context) {
 	if errors.Is(err, ErrNotFound) {
 		err = nil
 	}
-	m.answer(c, gin.H{"status": check.Status, "reason": check.Reason, "kinds": m.config.Kinds}, err)
+	m.answer(c, gin.H{"status": check.Status, "reason": check.Reason, "kinds": m.config.Kinds, "keep": m.config.Keep}, err)
 }
 
 // handleAsk [Route]: POST /api/members/check, a form with kind, name and 1 to 3 times file
@@ -124,7 +124,7 @@ func (m *Module) handleAsk(c *gin.Context) {
 	}
 	user, _ := m.config.Auth.CurrentUser(c)
 	check, err := m.Ask(c.Request.Context(), user.ID, kind, name, files)
-	m.answer(c, gin.H{"status": check.Status, "reason": check.Reason, "kinds": m.config.Kinds}, err)
+	m.answer(c, gin.H{"status": check.Status, "reason": check.Reason, "kinds": m.config.Kinds, "keep": m.config.Keep}, err)
 }
 
 // handleAll [Route]: GET /api/members/admin?status=waiting&page=1

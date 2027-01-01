@@ -2,7 +2,7 @@
 
 **[Example](https://sornisith.github.io/example/member-api)**
 
-Counts views and likes of people and shops, and gives a "verified" mark after you have looked at their ID document. Documents are encrypted and deleted after your decision. Works with SQLite, PostgreSQL and MySQL.
+Counts views and likes of people and shops, and gives a "verified" mark after you have looked at their ID document. Documents are encrypted and deleted after your decision, or kept with `Keep`. Works with SQLite, PostgreSQL and MySQL.
 
 ## Configuration
 
@@ -24,6 +24,7 @@ err := members.Init()
 | `Store` | `Store` | none = no ID check; `fileapi.Disk`, `fileapi.S3FromEnv()` |
 | `Key` | `[]byte` | required with `Store`: 32 bytes or more, encrypts the documents |
 | `OldKeys` | `[][]byte` | none; keys from before, they still open documents |
+| `Keep` | `bool` | `false` = deleted after the decision; `true` = accepted documents stay, encrypted, until `DeleteUser` |
 | `Kinds` | `[]string` | `id_card`, `passport`, `business` |
 | `Least` | `map[string]int` | 1 picture of each kind; `{"id_card": 3}`: front, back and face |
 | `Exists` | `func(ctx, id string) (bool, error)` | everybody can get likes |
@@ -51,7 +52,7 @@ authapi.Config{OnDelete: func(ctx context.Context, user authapi.User) error { re
 - `Like(ctx, userID, id, on) error`, `Liked(ctx, userID, id) (bool, error)`
 - `Ask(ctx, userID, kind, name, files) (Check, error)`: 1 to 3 pictures or PDF files, 8 MB each
 - `Check(ctx, userID) (Check, error)`, `Checks(ctx, status, page) ([]Check, error)`, `Document(ctx, userID, n) ([]byte, error)`
-- `Decide(ctx, userID, pass, reason, by) (Check, error)`: deletes the documents
+- `Decide(ctx, userID, pass, reason, by) (Check, error)`: deletes the documents, accepted ones stay with `Keep`
 - `DeleteUser(ctx, userID) error`
 - `memberapi.ErrNotFound`
 - `Sent(ctx, userID) (bool, error)`: the documents wait or are accepted
@@ -62,7 +63,7 @@ authapi.Config{OnDelete: func(ctx context.Context, user authapi.User) error { re
 | --- | --- | --- |
 | `GET` | `/api/members/likes/:id` | `{"likes": 1, "liked": false}` |
 | `PUT` `DELETE` | `/api/members/likes/:id` | the same, after the change |
-| `GET` | `/api/members/check` | `{"status": "waiting", "reason": "", "kinds": []}` |
+| `GET` | `/api/members/check` | `{"status": "waiting", "reason": "", "kinds": [], "keep": false}` |
 | `POST` | `/api/members/check` form `kind`, `name`, 1 to 3 `file` | the same |
 | `GET` | `/api/members/admin?status=waiting&page=1` | admin: checks |
 | `GET` | `/api/members/admin/:id/:n` | admin: a document, `n` from `0` |
@@ -71,7 +72,7 @@ authapi.Config{OnDelete: func(ctx context.Context, user authapi.User) error { re
 ## Limits
 
 - A view needs one row for each visitor and day in `nz_member_visits`, as a hash; rows of old days are deleted. Set `Key`, so nobody can guess an address from the hash.
-- New `Key`: put the old one in `OldKeys` until all waiting documents are decided.
-- Lost `Key`: waiting documents cannot be opened, ask for them again.
+- New `Key`: put the old one in `OldKeys` until all waiting documents are decided; with `Keep` for as long as you keep documents.
+- Lost `Key`: documents cannot be opened, ask for them again.
 - Allow a request body of 25 MB for `POST /api/members/check`.
-- Ask a lawyer how long you may keep names of ID documents in your country.
+- Ask a lawyer how long you may keep names and pictures of ID documents in your country.

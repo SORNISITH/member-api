@@ -52,7 +52,7 @@ type Store interface {
 	Delete(ctx context.Context, id string) error
 }
 
-// Check [Public]: the request of a user to be verified; the documents are deleted after the decision.
+// Check [Public]: the request of a user to be verified; the documents are deleted after the decision, or kept with Config.Keep.
 type Check struct {
 	UserID    string `json:"user_id" db:"user_id,key,size=191"`
 	Kind      string `json:"kind" db:"kind,size=40"`              // one of Config.Kinds
@@ -104,6 +104,7 @@ type Config struct {
 	Store       Store                                              // fileapi.Disk{Dir: "./uploads"}; nil -> no check of documents
 	Key         []byte                                             // 32 bytes or more, encrypts the documents; required with Store
 	OldKeys     [][]byte                                           // [][]byte{oldKey}: still opens documents, never used for new ones
+	Keep        bool                                               // true -> accepted documents stay, encrypted, until the user is deleted; false (default): deleted after the decision
 	Kinds       []string                                           // []string{"id_card", "passport", "business"} (default)
 	Least       map[string]int                                     // {"id_card": 3, "passport": 2}, pictures of one kind; 1 (default), 3 at most
 	Exists      func(ctx context.Context, id string) (bool, error) // who can get likes; nil -> everybody
@@ -406,7 +407,7 @@ func typeOf(file []byte) string {
 	return ""
 }
 
-// Document [Public]: returns a document of a waiting check, n starts at 0.
+// Document [Public]: returns a document of a waiting check, with Config.Keep of an accepted one too; n starts at 0.
 func (m *Module) Document(ctx context.Context, userID string, n int) ([]byte, error) {
 	check, err := m.Check(ctx, userID)
 	if err != nil {
@@ -447,7 +448,7 @@ func (m *Module) Checks(ctx context.Context, status string, page int) ([]Check, 
 	return found, err
 }
 
-// Decide [Public]: accepts or refuses a user and deletes the documents; false for a verified user takes the mark away.
+// Decide [Public]: accepts or refuses a user and deletes the documents, accepted ones stay with Config.Keep; false for a verified user takes the mark away.
 func (m *Module) Decide(ctx context.Context, userID string, pass bool, reason, by string) (Check, error) {
 	check, err := m.Check(ctx, userID)
 	if err != nil {
@@ -459,13 +460,18 @@ func (m *Module) Decide(ctx context.Context, userID string, pass bool, reason, b
 	if pass && check.Status != Waiting {
 		return check, refuse("there are no documents to accept")
 	}
-	files := ids(check)
-	check.Status, check.Reason, check.DecidedAt, check.DecidedBy, check.Count = Refused, reason, time.Now().UnixMilli(), by, 0
+	files, seen, before := ids(check), check.Files, check.Status
+	check.Status, check.Reason, check.DecidedAt, check.DecidedBy = Refused, reason, time.Now().UnixMilli(), by
 	if pass {
 		check.Status, check.Reason = Passed, ""
 	}
+	if pass && m.config.Keep {
+		files = nil
+	} else {
+		check.Files, check.Count = "", 0
+	}
 	// The same documents that the admin saw, not newer ones.
-	n, err := m.checks.Exec(ctx, "UPDATE {t} SET status = ?, reason = ?, files = '', decided_at = ?, decided_by = ? WHERE user_id = ? AND files = ?", check.Status, check.Reason, check.DecidedAt, by, userID, check.Files)
+	n, err := m.checks.Exec(ctx, "UPDATE {t} SET status = ?, reason = ?, files = ?, decided_at = ?, decided_by = ? WHERE user_id = ? AND files = ? AND status = ?", check.Status, check.Reason, check.Files, check.DecidedAt, by, userID, seen, before)
 	if err != nil {
 		return check, err
 	}
@@ -473,7 +479,6 @@ func (m *Module) Decide(ctx context.Context, userID string, pass bool, reason, b
 		return check, &Error{http.StatusConflict, "this has changed, look again"}
 	}
 	m.forget(ctx, files)
-	check.Files = ""
 	if m.config.OnDecide != nil {
 		m.config.OnDecide(context.WithoutCancel(ctx), check)
 	}

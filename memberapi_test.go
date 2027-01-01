@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -237,6 +239,23 @@ func TestMembers(t *testing.T) {
 			t.Error(err, len(store.files))
 		}
 		numbers(Numbers{})
+
+		m.config.Keep = true
+		ask("ann", "Ann", 200, png)
+		do("boss", "PUT", "/admin/ann", js, `{"pass":true}`, 200)
+		if got := do("boss", "GET", "/admin/ann/0", js, "", 200); got != png || strings.Contains(string(slices.Concat(slices.Collect(maps.Values(store.files))...)), "secret") {
+			t.Error("the accepted document is lost or open")
+		}
+		do("bob", "GET", "/admin/ann/0", js, "", 403)
+		do("boss", "PUT", "/admin/ann", js, `{"pass":false,"reason":"gone"}`, 200)
+		if len(store.files) != 0 {
+			t.Error("a refused document stays")
+		}
+		ask("ann", "Ann", 200, png)
+		do("boss", "PUT", "/admin/ann", js, `{"pass":true}`, 200)
+		if err := m.DeleteUser(t.Context(), "ann"); err != nil || len(store.files) != 0 {
+			t.Error("a document stays after the user: ", err)
+		}
 	})
 	if err := New(Config{DB: new(sql.DB), Store: &memory{}, Key: []byte("short")}).Init(); err == nil {
 		t.Error("a short key")
