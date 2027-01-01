@@ -62,7 +62,7 @@ func eachDatabase(t *testing.T, test func(t *testing.T, config Config)) {
 			}
 			prefix := fmt.Sprintf("member_test_%d_", time.Now().UnixNano()%1e10)
 			t.Cleanup(func() {
-				for _, table := range []string{"views", "likes", "checks"} {
+				for _, table := range []string{"views", "visits", "likes", "checks"} {
 					if _, err := db.DB.Exec("DROP TABLE IF EXISTS " + prefix + table); err != nil {
 						t.Error(err)
 					}
@@ -163,6 +163,24 @@ func TestMembers(t *testing.T) {
 			}
 		}
 		numbers(Numbers{Views: 2, Likes: 1})
+		// Another server, or the same one after a restart, knows the visitors too.
+		second := New(Config{DB: config.DB, Dialect: config.Dialect, TablePrefix: config.TablePrefix, Key: config.Key})
+		if err := errors.Join(second.Init(), second.visits.Insert(t.Context(), visit{"old", "2020-01-01"})); err != nil {
+			t.Fatal(err)
+		}
+		var all sync.WaitGroup
+		for range 5 {
+			all.Go(func() {
+				if err := second.View(t.Context(), "ann", "a"); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		all.Wait()
+		numbers(Numbers{Views: 2, Likes: 1})
+		if left, err := second.visits.Find(t.Context(), ""); err != nil || len(left) != 2 {
+			t.Error("old visits stay: ", left, err)
+		}
 
 		png := "\x89PNG\r\n\x1a\n secret number 123"
 		ask("ann", "Ann", 400)

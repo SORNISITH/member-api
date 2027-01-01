@@ -70,7 +70,7 @@ authapi.Config{OnDelete: func(ctx context.Context, user authapi.User) error { re
 
 ## Limits
 
-- Views are remembered in the memory of one process, up to 100,000 visitors a day.
+- A view needs one row for each visitor and day in `nz_member_visits`, as a hash; rows of old days are deleted. Set `Key`, so nobody can guess an address from the hash.
 - New `Key`: put the old one in `OldKeys` until all waiting documents are decided.
 - Lost `Key`: waiting documents cannot be opened, ask for them again.
 - Allow a request body of 25 MB for `POST /api/members/check`.

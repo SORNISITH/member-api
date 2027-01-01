@@ -13,9 +13,11 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -23,7 +25,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	authapi "github.com/SORNISITH/auth-api"
@@ -77,6 +79,12 @@ type views struct {
 	Count int64  `db:"views"`
 }
 
+// visit [Private]: one visitor of a page on one day, deleted on the next day.
+type visit struct {
+	ID  string `db:"id,key,size=64"` // hash of member, visitor and day
+	Day string `db:"day,size=10,index"`
+}
+
 // like [Private]: one like of a user.
 type like struct {
 	ID        string `db:"id,key,size=64"` // hash of both users
@@ -128,9 +136,8 @@ type Module struct {
 	checks dbtable.Table[Check]
 	boxes  []cipher.AEAD // the first one is for Key, then OldKeys
 
-	mu   sync.Mutex
-	day  string
-	seen map[[32]byte]bool // visitors of this day
+	visits dbtable.Table[visit]
+	day    atomic.Value // the day when old visits were deleted
 }
 
 // New [Public]: creates the module.
@@ -147,6 +154,7 @@ func New(config Config) *Module {
 		config.Logger = slog.Default()
 	}
 	return &Module{config: config, views: dbtable.Table[views]{DB: config.DB, Dialect: config.Dialect, Name: config.TablePrefix + "views"},
+		visits: dbtable.Table[visit]{DB: config.DB, Dialect: config.Dialect, Name: config.TablePrefix + "visits"},
 		likes:  dbtable.Table[like]{DB: config.DB, Dialect: config.Dialect, Name: config.TablePrefix + "likes"},
 		checks: dbtable.Table[Check]{DB: config.DB, Dialect: config.Dialect, Name: config.TablePrefix + "checks"}}
 }
@@ -176,7 +184,7 @@ func (m *Module) Init() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	if err := errors.Join(m.views.Sync(ctx), m.likes.Sync(ctx), m.checks.Sync(ctx)); err != nil {
+	if err := errors.Join(m.views.Sync(ctx), m.visits.Sync(ctx), m.likes.Sync(ctx), m.checks.Sync(ctx)); err != nil {
 		return fmt.Errorf("member-api: %w", err)
 	}
 	if c.Router != nil {
@@ -216,17 +224,24 @@ func (m *Module) count(ctx context.Context, id string) (n int64, err error) {
 
 // View [Public]: counts a visit of the page of a member, once a day for each visitor: members.View(ctx, id, c.ClientIP()+c.Request.UserAgent()).
 func (m *Module) View(ctx context.Context, id, visitor string) error {
-	key, today := sha256.Sum256([]byte(id+"\x00"+visitor)), time.Now().Format(time.DateOnly)
-	m.mu.Lock()
-	// shortcut: in the memory of one process and 100,000 visitors, use a table for more.
-	if m.day != today || len(m.seen) >= 100_000 {
-		m.day, m.seen = today, map[[32]byte]bool{}
+	today := time.Now().UTC().Format(time.DateOnly)
+	if m.day.Swap(today) != today {
+		if _, err := m.visits.Exec(ctx, "DELETE FROM {t} WHERE day < ?", today); err != nil {
+			m.config.Logger.Error("member-api: delete old visits", "error", err)
+		}
 	}
-	old := m.seen[key]
-	m.seen[key] = true
-	m.mu.Unlock()
-	if old {
-		return nil
+	// With Key nobody can guess the address of a visitor from the table.
+	mac := hmac.New(sha256.New, m.config.Key)
+	_, _ = mac.Write([]byte(id + "\x00" + visitor + "\x00" + today))
+	key := hex.EncodeToString(mac.Sum(nil))
+	if old, err := m.visits.Find(ctx, "WHERE id = ?", key); err != nil || len(old) > 0 {
+		return err
+	}
+	if err := m.visits.Insert(ctx, visit{key, today}); err != nil {
+		if old, again := m.visits.Find(ctx, "WHERE id = ?", key); again == nil && len(old) > 0 {
+			return nil // the same visitor in the same moment
+		}
+		return err
 	}
 	add := func() (int64, error) { return m.views.Exec(ctx, "UPDATE {t} SET views = views + 1 WHERE id = ?", id) }
 	n, err := add()
