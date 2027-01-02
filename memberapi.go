@@ -64,6 +64,8 @@ type Check struct {
 	CreatedAt int64  `json:"created_at" db:"created_at,index"`    // milliseconds
 	DecidedAt int64  `json:"decided_at" db:"decided_at"`          // 0 = not yet
 	DecidedBy string `json:"decided_by" db:"decided_by,size=191"` // user ID of the admin
+	Shop      string `json:"shop" db:"-"`                         // from Config.Fill: name of the shop of this user
+	ShopState string `json:"shop_state" db:"-"`                   // from Config.Fill: "open", "blocked" ...
 }
 
 // Numbers [Public]: what everybody sees about a member.
@@ -95,23 +97,25 @@ type like struct {
 
 // Config [Public]: settings and dependencies.
 type Config struct {
-	Router      gin.IRouter                                        // r, or nil -> no routes
-	Auth        authapi.Authenticator                              // required with Router
-	DB          *sql.DB                                            // required
-	Dialect     string                                             // "sqlite" (default) | "postgres" | "mysql"
-	TablePrefix string                                             // "nz_member_" (default)
-	Prefix      string                                             // "/api/members" (default)
-	Store       Store                                              // fileapi.Disk{Dir: "./uploads"}; nil -> no check of documents
-	Key         []byte                                             // 32 bytes or more, encrypts the documents; required with Store
-	OldKeys     [][]byte                                           // [][]byte{oldKey}: still opens documents, never used for new ones
-	Keep        bool                                               // true -> accepted documents stay, encrypted, until the user is deleted; false (default): deleted after the decision
-	Kinds       []string                                           // []string{"id_card", "passport", "business"} (default)
-	Least       map[string]int                                     // {"id_card": 3, "passport": 2}, pictures of one kind; 1 (default), 3 at most
-	Exists      func(ctx context.Context, id string) (bool, error) // who can get likes; nil -> everybody
-	OnAsk       func(ctx context.Context, check Check)             // tell the staff that documents wait
-	OnDecide    func(ctx context.Context, check Check)             // tell the user
-	Admin       gin.HandlerFunc                                    // perms.Require("members", "manage"); nil -> no admin routes
-	Logger      *slog.Logger                                       // slog.Default() (default)
+	Router      gin.IRouter                                              // r, or nil -> no routes
+	Auth        authapi.Authenticator                                    // required with Router
+	DB          *sql.DB                                                  // required
+	Dialect     string                                                   // "sqlite" (default) | "postgres" | "mysql"
+	TablePrefix string                                                   // "nz_member_" (default)
+	Prefix      string                                                   // "/api/members" (default)
+	Store       Store                                                    // fileapi.Disk{Dir: "./uploads"}; nil -> no check of documents
+	Key         []byte                                                   // 32 bytes or more, encrypts the documents; required with Store
+	OldKeys     [][]byte                                                 // [][]byte{oldKey}: still opens documents, never used for new ones
+	Keep        bool                                                     // true -> accepted documents stay, encrypted, until the user is deleted; false (default): deleted after the decision
+	Kinds       []string                                                 // []string{"id_card", "passport", "business"} (default)
+	Least       map[string]int                                           // {"id_card": 3, "passport": 2}, pictures of one kind; 1 (default), 3 at most
+	Exists      func(ctx context.Context, id string) (bool, error)       // who can get likes; nil -> everybody
+	OnAsk       func(ctx context.Context, check Check)                   // tell the staff that documents wait
+	OnDecide    func(ctx context.Context, check Check)                   // tell the user
+	Find        func(ctx context.Context, text string) ([]string, error) // user IDs for the search of the Admin: shops with this name or phone
+	Fill        func(ctx context.Context, checks []Check) error          // sets Shop and ShopState in the list of the Admin
+	Admin       gin.HandlerFunc                                          // perms.Require("members", "manage"); nil -> no admin routes
+	Logger      *slog.Logger                                             // slog.Default() (default)
 }
 
 // Error [Public]: a message for the user with its HTTP status.
@@ -439,9 +443,39 @@ func (m *Module) Document(ctx context.Context, userID string, n int) ([]byte, er
 	return nil, err
 }
 
-// Checks [Public]: returns 50 checks with this status, "" = all, oldest first.
+// Checks [Public]: returns 50 checks with this status, "" = all; waiting ones oldest first, the others newest first.
 func (m *Module) Checks(ctx context.Context, status string, page int) ([]Check, error) {
-	found, err := m.checks.Find(ctx, "WHERE (? = '' OR status = ?) ORDER BY created_at, user_id LIMIT 50 OFFSET ?", status, status, (min(max(page, 1), 1_000_000)-1)*50)
+	return m.Search(ctx, "", status, page)
+}
+
+// Search [Public]: Checks with this text in the name of the document, a user ID, or what Config.Find knows, "" = all.
+func (m *Module) Search(ctx context.Context, text, status string, page int) ([]Check, error) {
+	where, args := "WHERE (? = '' OR status = ?)", []any{status, status}
+	if text = strings.TrimSpace(text); text != "" {
+		like := "%" + strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(strings.ToLower(text)) + "%"
+		where, args = where+" AND (LOWER(name) LIKE ? ESCAPE '!' OR user_id = ?", append(args, like, text)
+		if m.config.Find != nil {
+			ids, err := m.config.Find(ctx, text)
+			if err != nil {
+				return nil, err
+			}
+			if ids = ids[:min(len(ids), 500)]; len(ids) > 0 {
+				where += " OR user_id IN (?" + strings.Repeat(", ?", len(ids)-1) + ")"
+				for _, id := range ids {
+					args = append(args, id)
+				}
+			}
+		}
+		where += ")"
+	}
+	order := " ORDER BY created_at DESC, user_id"
+	if status == Waiting {
+		order = " ORDER BY created_at, user_id"
+	}
+	found, err := m.checks.Find(ctx, where+order+" LIMIT 50 OFFSET ?", append(args, (min(max(page, 1), 1_000_000)-1)*50)...)
+	if err == nil && m.config.Fill != nil && len(found) > 0 {
+		err = m.config.Fill(ctx, found)
+	}
 	for i := range found {
 		found[i].Count = len(ids(found[i]))
 	}

@@ -127,10 +127,10 @@ func (m *Module) handleAsk(c *gin.Context) {
 	m.answer(c, gin.H{"status": check.Status, "reason": check.Reason, "kinds": m.config.Kinds, "keep": m.config.Keep}, err)
 }
 
-// handleAll [Route]: GET /api/members/admin?status=waiting&page=1
+// handleAll [Route]: GET /api/members/admin?status=waiting&q=ann&page=1
 func (m *Module) handleAll(c *gin.Context) {
 	page, _ := strconv.Atoi(c.Query("page"))
-	list, err := m.Checks(c.Request.Context(), c.Query("status"), page)
+	list, err := m.Search(c.Request.Context(), c.Query("q"), c.Query("status"), page)
 	m.answer(c, list, err)
 }
 

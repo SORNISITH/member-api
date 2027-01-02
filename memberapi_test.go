@@ -216,6 +216,18 @@ func TestMembers(t *testing.T) {
 		if got := do("boss", "GET", "/admin?status=waiting", js, "", 200); !strings.Contains(got, `"files":1`) {
 			t.Error(got)
 		}
+		m.config.Find = func(_ context.Context, text string) ([]string, error) {
+			if text == "flower" {
+				return []string{"ann", "nobody"}, nil
+			}
+			return nil, nil
+		}
+		m.config.Fill = func(_ context.Context, checks []Check) error { checks[0].Shop = "Flower shop"; return nil }
+		for q, there := range map[string]bool{"AN": true, "ann": true, "flower": true, "%25": false, "xyz": false} {
+			if got := do("boss", "GET", "/admin?status=waiting&q="+q, js, "", 200); strings.Contains(got, "Flower shop") != there {
+				t.Error("search ", q, got)
+			}
+		}
 		if got := do("boss", "GET", "/admin/ann/0", js, "", 200); got != png {
 			t.Error(got)
 		}

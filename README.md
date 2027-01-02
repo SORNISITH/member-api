@@ -30,6 +30,8 @@ err := members.Init()
 | `Exists` | `func(ctx, id string) (bool, error)` | everybody can get likes |
 | `OnAsk` | `func(ctx, Check)` | none; tell the staff |
 | `OnDecide` | `func(ctx, Check)` | none; tell the user |
+| `Find` | `func(ctx, text string) ([]string, error)` | none; user IDs for the search of the admin, as shops with this name |
+| `Fill` | `func(ctx, []Check) error` | none; sets `Shop` and `ShopState` in the list of the admin |
 | `Admin` | `gin.HandlerFunc` | none = no admin routes |
 | `Logger` | `*slog.Logger` | `slog.Default()` |
 
@@ -51,7 +53,7 @@ authapi.Config{OnDelete: func(ctx context.Context, user authapi.User) error { re
 - `View(ctx, id, visitor) error`
 - `Like(ctx, userID, id, on) error`, `Liked(ctx, userID, id) (bool, error)`
 - `Ask(ctx, userID, kind, name, files) (Check, error)`: 1 to 3 pictures or PDF files, 8 MB each
-- `Check(ctx, userID) (Check, error)`, `Checks(ctx, status, page) ([]Check, error)`, `Document(ctx, userID, n) ([]byte, error)`
+- `Check(ctx, userID) (Check, error)`, `Checks(ctx, status, page) ([]Check, error)`, `Search(ctx, text, status, page) ([]Check, error)`, `Document(ctx, userID, n) ([]byte, error)`
 - `Decide(ctx, userID, pass, reason, by) (Check, error)`: deletes the documents, accepted ones stay with `Keep`
 - `DeleteUser(ctx, userID) error`
 - `memberapi.ErrNotFound`
@@ -65,7 +67,7 @@ authapi.Config{OnDelete: func(ctx context.Context, user authapi.User) error { re
 | `PUT` `DELETE` | `/api/members/likes/:id` | the same, after the change |
 | `GET` | `/api/members/check` | `{"status": "waiting", "reason": "", "kinds": [], "keep": false}` |
 | `POST` | `/api/members/check` form `kind`, `name`, 1 to 3 `file` | the same |
-| `GET` | `/api/members/admin?status=waiting&page=1` | admin: checks |
+| `GET` | `/api/members/admin?status=waiting&q=&page=1` | admin: checks |
 | `GET` | `/api/members/admin/:id/:n` | admin: a document, `n` from `0` |
 | `PUT` | `/api/members/admin/:id` `{"pass": true, "reason": ""}` | admin: check |
 
